@@ -1,7 +1,7 @@
 """Refresh February 2026 RQ8 values (eval 15), with resumable original-value preservation.
 
-Run: py redo.py 182
-Preview: py scripts/_1_8_2_refresh_feb2026_rq8_values.py --dry-run
+Run: py redo.py 183
+Preview: py scripts/_1_8_3_refresh_feb2026_rq8_values.py --dry-run
 Requires MONGO_URL, ADEPT_URL, and the recorded scenarios on ADEPT.
 """
 

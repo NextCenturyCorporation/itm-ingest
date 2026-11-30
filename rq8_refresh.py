@@ -56,6 +56,7 @@ class RefreshConfig:
                      for attribute in ATTRIBUTES)
 
 
+# Keep persisted refresh IDs stable when deployment scripts are renumbered.
 FEBRUARY = RefreshConfig(15, "February 2026", "1_8_2")
 CANADA = RefreshConfig(18, "Canada October 2026", "1_8_5")
 UK = RefreshConfig(19, "UK October 2026", "1_8_6")
