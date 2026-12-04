@@ -1,5 +1,5 @@
 from scripts._0_8_3_June_Collab_Comparison_Generation import main as gen_comp
-from ph2_repop import main as ph2_repop_main
+from old_repop_scripts.ph2_repop import main as ph2_repop_main
 from bson import ObjectId
 def main(mongo_db):
     # spurious incomplete/empty survey documents messing with results
