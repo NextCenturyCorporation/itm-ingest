@@ -1,6 +1,7 @@
 """Refresh UK October 2026 RQ8 values (eval 19).
 
 Run: py redo.py 187
+Recreate sessions: py redo.py 187 --recreate-sessions
 Preview: py scripts/_1_8_7_refresh_uk2026_rq8_values.py --dry-run
 Requires MONGO_URL, ADEPT_URL, June text assessments, and February OW scenarios on ADEPT.
 """
@@ -14,9 +15,10 @@ if __package__ in (None, ""):
 from rq8_refresh import UK, cli as refresh_cli, main as refresh_main
 
 
-def main(mongo_db, dry_run=False, pids=None, verify_only=False, scoring_workers=2):
+def main(mongo_db, dry_run=False, pids=None, verify_only=False, scoring_workers=2,
+         recreate_sessions=False):
     return refresh_main(mongo_db, dry_run=dry_run, pids=pids, verify_only=verify_only,
-                        scoring_workers=scoring_workers, config=UK)
+                        scoring_workers=scoring_workers, config=UK, recreate_sessions=recreate_sessions)
 
 
 def cli(argv=None):
