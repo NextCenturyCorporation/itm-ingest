@@ -183,6 +183,16 @@ def matches_value(value, expected):
     return value is expected if value is MISSING or expected is MISSING else same(value, expected)
 
 
+def matches_previous(field, value):
+    original = field["value"] if field["present"] else MISSING
+    if matches_value(value, original):
+        return True
+    if "previous_present" in field:
+        previous = field["previous_value"] if field["previous_present"] else MISSING
+        return matches_value(value, previous)
+    return False
+
+
 def load_documents(db, baselines, config=FEBRUARY):
     ids = {}
     for baseline in baselines:
@@ -192,7 +202,7 @@ def load_documents(db, baselines, config=FEBRUARY):
             for document in db[collection].find({"evalNumber": config.eval_number, "_id": {"$in": document_ids}})}
 
 
-def publish_document(collection, baseline, values, current=MISSING, config=FEBRUARY):
+def publish_document(collection, baseline, values, current=MISSING, config=FEBRUARY, validate_only=False):
     if current is MISSING:
         current = collection.find_one({"_id": baseline["id"], "evalNumber": config.eval_number})
     if current is None:
@@ -224,19 +234,18 @@ def publish_document(collection, baseline, values, current=MISSING, config=FEBRU
                 else:
                     updates[path] = copy.deepcopy(original)
             continue
-        if path not in values:
-            continue
-        if not ((previous is MISSING and original is MISSING)
-                or (previous is not MISSING and original is not MISSING and same(previous, original))
-                or (previous is not MISSING and same(previous, values[path]))):
+        if not (matches_previous(field, previous)
+                or (path in values and matches_value(previous, values[path]))):
             raise RefreshError(f"Affected field changed concurrently: {baseline['id']} / {path}.")
         backup_path = path + "_old"
         backup = get_path(current, backup_path)
         if field["backup_present"]:
             if backup is MISSING or not same(backup, field["backup"]):
                 raise RefreshError(f"Existing backup changed: {baseline['id']} / {backup_path}.")
-        elif backup is not MISSING and (not field["present"] or not same(backup, original)):
+        elif backup is not MISSING and (mode == "new" or not field["present"] or not same(backup, original)):
             raise RefreshError(f"Unexpected backup: {baseline['id']} / {backup_path}.")
+        if path not in values:
+            continue
         condition(query, path, previous)
         condition(query, backup_path, backup)
         if mode == "replace" and backup is MISSING and field["present"]:
@@ -245,6 +254,8 @@ def publish_document(collection, baseline, values, current=MISSING, config=FEBRU
             updates[path] = copy.deepcopy(values[path])
     if not updates and not unsets:
         return False
+    if validate_only:
+        return True
     guard_source(query, current, set(paths + [p + "_old" for p in paths] + [config.marker]))
     operations = {"$set": updates} if updates else {}
     if unsets:
@@ -438,6 +449,62 @@ def save_state(collection, anchor_id, previous, state, config=FEBRUARY):
     return copy.deepcopy(state)
 
 
+def restart_state(db, previous, groups, server, config=FEBRUARY):
+    state = copy.deepcopy(previous)
+    current_documents = load_documents(db, state["documents"], config)
+    # Partially published runs and newer comparisons can reference different sessions.
+    aliases = state.setdefault("text_session_aliases", {})
+    for group in groups:
+        if group["kind"] == "open_world":
+            continue
+        session_ids = {state["sessions"].get(group["key"], {}).get("sid")}
+        member_ids = {str(document["_id"]) for document in group["members"]}
+        for baseline in state["documents"]:
+            if baseline["collection"] != "userScenarioResults" or str(baseline["id"]) not in member_ids:
+                continue
+            current = current_documents.get((baseline["collection"], str(baseline["id"])))
+            if current is None:
+                raise RefreshError(f"Missing text record {baseline['id']}.")
+            session_ids.add(get_path(current, group["field"]))
+            for field in baseline["fields"]:
+                if field["path"] == group["field"]:
+                    session_ids.add(field["value"] if field["present"] else None)
+                    session_ids.add(field.get("previous_value") if field.get("previous_present") else None)
+        for sid in session_ids:
+            if sid is MISSING or not sid:
+                continue
+            if sid in aliases and aliases[sid] != group["key"]:
+                raise RefreshError("One text session belongs to conflicting replacement groups.")
+            aliases[sid] = group["key"]
+    known = {(baseline["collection"], str(baseline["id"])) for baseline in state["documents"]}
+    for document in db["humanToADMComparison"].find({
+        "evalNumber": config.eval_number, "text_session_id": {"$in": sorted(aliases)},
+    }):
+        key = ("humanToADMComparison", str(document["_id"]))
+        if key not in known:
+            baseline = snapshot_fields(document, ["text_session_id"], config)
+            baseline["collection"] = key[0]
+            state["documents"].append(baseline)
+            current_documents[key] = document
+    for baseline in state["documents"]:
+        current = current_documents.get((baseline["collection"], str(baseline["id"])))
+        if current is None:
+            raise RefreshError(f"Missing eval {config.eval_number} document {baseline['id']}.")
+        # Retain the first snapshot and its backups, including originally absent fields.
+        for field in baseline["fields"]:
+            if field.get("mode", "replace") == "original":
+                continue
+            value = get_path(current, field["path"])
+            field["previous_present"] = value is not MISSING
+            field["previous_value"] = None if value is MISSING else copy.deepcopy(value)
+        values = document_values(state, baseline["collection"], baseline["id"])
+        publish_document(db[baseline["collection"]], baseline, values, current=current,
+                         config=config, validate_only=True)
+    state.update(server=server, phase="populating", updates=[])
+    state.pop("check_sessions", None)
+    return state
+
+
 def document_values(state, collection, document_id):
     for update in state["updates"]:
         if update["collection"] == collection and update["id"] == document_id:
@@ -460,6 +527,29 @@ def fetch_profiles(state, groups, scoring):
         return sid, profile
 
     return dict(scoring.map(fetch, list(expected.items())))
+
+
+def fetch_existing_profiles(state, groups, scoring):
+    def fetch(client, group):
+        saved = state["sessions"].get(group["key"], {}).get("sid")
+        candidates = []
+        current_ids = {get_path(document, group["field"]) for document in group["members"]}
+        current_ids = {sid for sid in current_ids if isinstance(sid, str) and sid}
+        if len(current_ids) == 1:
+            sid = next(iter(current_ids))
+            candidates.append(sid)
+        if saved and saved not in candidates:
+            candidates.append(saved)
+        for sid in candidates:
+            profile = client.profile(sid)
+            try:
+                require_profile(profile, group["expected"])
+            except RefreshError:
+                continue
+            return group["key"], sid, profile
+        return group["key"], None, None
+
+    return scoring.map(fetch, groups)
 
 
 def fetch_midpoints(state, groups, scoring):
@@ -540,6 +630,8 @@ def fetch_values(state, groups, client, profiles=None, scoring=None, midpoint_pr
                 if name in text_sessions and text_sessions[name] != sid:
                     raise RefreshError(f"Ambiguous {config.label} text session for {name}.")
                 text_sessions[name] = sid
+    for old_sid, group_key in state.get("text_session_aliases", {}).items():
+        replacement_ids[old_sid] = state["sessions"][group_key]["sid"]
     for baseline in state["documents"]:
         if baseline["collection"] == "humanToADMComparison":
             old_sid = baseline["fields"][0]["value"]
@@ -625,10 +717,8 @@ def verify_documents(db, state, config=FEBRUARY):
                     raise RefreshError(f"Original text midpoint backup changed: {path}.")
                 continue
             if path not in values:
-                original = field["value"] if field["present"] else MISSING
                 current_value = get_path(current, path)
-                if not ((original is MISSING and current_value is MISSING)
-                        or (original is not MISSING and current_value is not MISSING and same(original, current_value))):
+                if not matches_previous(field, current_value):
                     raise RefreshError(f"Unrefreshed field changed: {baseline['id']} / {path}.")
                 continue
             value = get_path(current, path)
@@ -684,8 +774,8 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
         groups = participant_groups(sims, texts, config)
         state = sims[0].get(config.marker)
         if state is not None:
-            if state.get("server") != client.url or state.get("inputs") != {g["key"]: g["input_hash"] for g in groups}:
-                raise RefreshError(f"Source responses, group membership, or ADEPT server changed for {pid}.")
+            if state.get("inputs") != {g["key"]: g["input_hash"] for g in groups}:
+                raise RefreshError(f"Source responses or group membership changed for {pid}.")
             if state.get("schema_version") is None:
                 if verify_only:
                     raise RefreshError(f"Participant {pid} needs the text _new extension; rerun the refresh first.")
@@ -696,12 +786,14 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
             raise RefreshError(f"Participant {pid} has not been refreshed.")
         else:
             state = build_state(mongo_db, sims, texts, groups, client.url, config)
-        warnings = missing_openworld_observations(groups) if state["phase"] != "complete" else []
+        warnings = missing_openworld_observations(groups)
         if not warnings:
             if verify_only and state["phase"] != "complete":
                 raise RefreshError(f"Participant {pid} has not completed its refresh.")
             for group in groups:
                 client.check_scenarios(group["responses"])
+            if not verify_only and sims[0].get(config.marker) is not None:
+                state = restart_state(mongo_db, state, groups, client.url, config)
         plans.append((pid, sims[0], texts, groups, state, warnings))
     print(f"{config.label} eval {config.eval_number}: {len(plans)} participants, "
           f"{sum(len(p[3]) for p in plans)} session groups; dry_run={dry_run}, verify_only={verify_only}.", flush=True)
@@ -724,29 +816,30 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
                 print(f"Participant {pid}: {len(groups)} groups, {sum(len(g['responses']) for g in groups)} saved responses; no writes.", flush=True)
                 continue
             try:
-                if state["phase"] == "complete" or verify_only:
+                if verify_only:
                     verify_documents(mongo_db, state, config)
                     counts["completed"] += 1
                     print(f"Participant {pid}: already complete; verified {len(state['documents'])} documents "
                           f"in {perf_counter() - started:.1f}s.", flush=True)
                     continue
                 saved = copy.deepcopy(anchor.get(config.marker))
-                if saved is None or saved.get("schema_version") != SCHEMA_VERSION:
+                if saved is None or not same(saved, state):
                     saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
-                profiles = {}
-                if state["phase"] == "publishing" or state.get("check_sessions"):
-                    print(f"Participant {pid}: validating saved sessions with {scoring_workers} scoring workers.", flush=True)
-                    phase_started = perf_counter()
-                    profiles = fetch_profiles(state, groups, scoring)
-                    timings["profiles"] += perf_counter() - phase_started
-                    state["check_sessions"] = False
                 if state["phase"] == "populating":
-                    print(f"Participant {pid}: replaying missing sessions; reusing {len(state['sessions'])} saved sessions.", flush=True)
+                    print(f"Participant {pid}: rescoring existing sessions with {scoring_workers} scoring workers.", flush=True)
                     phase_started = perf_counter()
-                    for group in groups:
-                        if state["sessions"].get(group["key"]):
-                            counts["sessions_reused"] += 1
-                            continue
+                    existing = fetch_existing_profiles(state, groups, scoring)
+                    timings["profiles"] += perf_counter() - phase_started
+                    profiles = {sid: profile for _, sid, profile in existing if sid}
+                    state["sessions"] = {key: {"sid": sid, "verified": True}
+                                         for key, sid, _ in existing if sid}
+                    missing = [group for group in groups if group["key"] not in state["sessions"]]
+                    counts["sessions_reused"] += len(groups) - len(missing)
+                    saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
+                    print(f"Participant {pid}: reusing {len(groups) - len(missing)} sessions; "
+                          f"repopulating {len(missing)} missing or invalid sessions.", flush=True)
+                    phase_started = perf_counter()
+                    for group in missing:
                         sid, _ = client.populate(group["responses"], fetch_profile=False,
                                                  justification=f"{config.label} RQ8 refresh {config.version.replace('_', '.')}")
                         # Save only fully acknowledged replays, before expensive scoring.
@@ -754,9 +847,9 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
                         saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
                         counts["sessions_created"] += 1
                     timings["replay"] = perf_counter() - phase_started
-                    print(f"Participant {pid}: validating {len(groups)} profiles with {scoring_workers} scoring workers.", flush=True)
                     phase_started = perf_counter()
-                    profiles = fetch_profiles(state, groups, scoring)
+                    if missing:
+                        profiles.update(fetch_profiles(state, missing, scoring))
                     for session in state["sessions"].values():
                         session["verified"] = True
                     saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
@@ -766,19 +859,6 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
                     midpoint_profiles = fetch_midpoints(state, groups, scoring)
                     fetch_values(state, groups, client, profiles=profiles, scoring=scoring,
                                  midpoint_profiles=midpoint_profiles, config=config)
-                    timings["scores"] = perf_counter() - phase_started
-                    state["phase"] = "publishing"
-                    saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
-                if state["phase"] == "text_refresh":
-                    text_groups = [group for group in groups if group["kind"] == "text"]
-                    print(f"Participant {pid}: refreshing text values with {scoring_workers} scoring workers.", flush=True)
-                    phase_started = perf_counter()
-                    if not profiles:
-                        profiles = fetch_profiles(state, text_groups, scoring)
-                    timings["profiles"] += perf_counter() - phase_started
-                    phase_started = perf_counter()
-                    midpoint_profiles = fetch_midpoints(state, text_groups, scoring)
-                    fetch_text_values(state, groups, client, profiles=profiles, midpoint_profiles=midpoint_profiles)
                     timings["scores"] = perf_counter() - phase_started
                     state["phase"] = "publishing"
                     saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
