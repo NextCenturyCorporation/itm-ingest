@@ -741,9 +741,11 @@ def verify_documents(db, state, config=FEBRUARY):
 
 
 def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
-        scoring_workers=2, scoring_client_factory=None, config=FEBRUARY):
+        scoring_workers=2, scoring_client_factory=None, config=FEBRUARY, recreate_sessions=False):
     if scoring_workers not in (1, 2):
         raise ValueError("Use one or two scoring workers.")
+    if recreate_sessions and verify_only:
+        raise ValueError("Session recreation cannot be combined with verify-only mode.")
     if scoring_client_factory is None:
         def scoring_client_factory():
             return AdeptClient(client.url, timeout=client.timeout, http=requests.Session())
@@ -796,7 +798,8 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
                 state = restart_state(mongo_db, state, groups, client.url, config)
         plans.append((pid, sims[0], texts, groups, state, warnings))
     print(f"{config.label} eval {config.eval_number}: {len(plans)} participants, "
-          f"{sum(len(p[3]) for p in plans)} session groups; dry_run={dry_run}, verify_only={verify_only}.", flush=True)
+          f"{sum(len(p[3]) for p in plans)} session groups; dry_run={dry_run}, "
+          f"verify_only={verify_only}, recreate_sessions={recreate_sessions}.", flush=True)
     with ScoringPool(scoring_client_factory, scoring_workers) as scoring:
         for pid, anchor, texts, groups, state, warnings in plans:
             started = perf_counter()
@@ -826,9 +829,9 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
                 if saved is None or not same(saved, state):
                     saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
                 if state["phase"] == "populating":
-                    print(f"Participant {pid}: rescoring existing sessions with {scoring_workers} scoring workers.", flush=True)
+                    print(f"Participant {pid}: preparing sessions with {scoring_workers} scoring workers.", flush=True)
                     phase_started = perf_counter()
-                    existing = fetch_existing_profiles(state, groups, scoring)
+                    existing = [] if recreate_sessions else fetch_existing_profiles(state, groups, scoring)
                     timings["profiles"] += perf_counter() - phase_started
                     profiles = {sid: profile for _, sid, profile in existing if sid}
                     state["sessions"] = {key: {"sid": sid, "verified": True}
@@ -836,8 +839,9 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
                     missing = [group for group in groups if group["key"] not in state["sessions"]]
                     counts["sessions_reused"] += len(groups) - len(missing)
                     saved = save_state(mongo_db["humanSimulator"], anchor["_id"], saved, state, config)
+                    description = "sessions (forced recreation)" if recreate_sessions else "missing or invalid sessions"
                     print(f"Participant {pid}: reusing {len(groups) - len(missing)} sessions; "
-                          f"repopulating {len(missing)} missing or invalid sessions.", flush=True)
+                          f"repopulating {len(missing)} {description}.", flush=True)
                     phase_started = perf_counter()
                     for group in missing:
                         sid, _ = client.populate(group["responses"], fetch_profile=False,
@@ -888,13 +892,18 @@ def run(mongo_db, client, pids=None, dry_run=False, verify_only=False,
     return counts
 
 
-def main(mongo_db, dry_run=False, pids=None, verify_only=False, scoring_workers=2, config=FEBRUARY):
+def main(mongo_db, dry_run=False, pids=None, verify_only=False, scoring_workers=2,
+         config=FEBRUARY, recreate_sessions=False):
+    # redo.py passes its optional argument positionally rather than parsing CLI flags.
+    if dry_run == "--recreate-sessions":
+        dry_run, recreate_sessions = False, True
     url = str(env_config("ADEPT_URL", default="") or "").strip()
     if not url:
         raise RefreshError("ADEPT_URL is required.")
     with requests.Session() as http:
         return run(mongo_db, AdeptClient(url, http=http), pids=pids, dry_run=dry_run,
-                   verify_only=verify_only, scoring_workers=scoring_workers, config=config)
+                   verify_only=verify_only, scoring_workers=scoring_workers, config=config,
+                   recreate_sessions=recreate_sessions)
 
 
 def cli(argv=None, config=FEBRUARY):
@@ -902,17 +911,22 @@ def cli(argv=None, config=FEBRUARY):
     parser.add_argument("--pid", action="append", help="Select one participant; repeat to select several")
     parser.add_argument("--scoring-workers", type=int, choices=(1, 2), default=2,
                         help="Concurrent scoring reads; session replay and database updates remain sequential (default: 2)")
+    parser.add_argument("--recreate-sessions", action="store_true",
+                        help="Recreate all participant text and open-world sessions before rescoring")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Validate saved responses and scenarios without any writes")
     modes.add_argument("--verify-only", action="store_true", help="Verify previously published values, backups, and untouched data")
     args = parser.parse_args(argv)
+    if args.recreate_sessions and args.verify_only:
+        parser.error("--recreate-sessions cannot be combined with --verify-only")
     mongo_url = str(env_config("MONGO_URL", default="") or "").strip()
     if not mongo_url:
         parser.error("MONGO_URL is required")
     try:
         with MongoClient(mongo_url, serverSelectionTimeoutMS=10000) as mongo:
             main(mongo["dashboard"], dry_run=args.dry_run, pids=args.pid,
-                 verify_only=args.verify_only, scoring_workers=args.scoring_workers, config=config)
+                 verify_only=args.verify_only, scoring_workers=args.scoring_workers, config=config,
+                 recreate_sessions=args.recreate_sessions)
     except Exception as error:
         print(f"{config.label} refresh failed: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
         return 1
